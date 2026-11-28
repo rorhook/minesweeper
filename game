@@ -1,0 +1,692 @@
+import random
+import time
+
+LEVELS = {
+    'easy': (9, 9, 10),
+    'medium': (12, 12, 25),
+    'hard': (16, 16, 40),
+}
+
+CUSTOM_MIN = 5
+CUSTOM_MAX = 20
+CUSTOM_MAX_MINES_PERCENT = 25
+
+SCORE_FILE = 'scores.txt'
+MAX_SCORES = 5
+HINT_PENALTY = 10
+
+LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+RESET = '\033[0m'
+COLORS = {
+    '#': '90', # gray
+    '.': '90', # gray
+    '1': '34', # blue
+    '2': '32', # green
+    '3': '31', # red
+    '4': '35', # purple
+    '5': '33', # yellow
+    '6': '36', # cyan
+    '7': '37', # white
+    '8': '37', # white
+    'F': '33', # yellow
+    '*': '31', # red
+    'X': '41', # red background
+    'W': '43', # yellow background
+}
+
+HELP = (
+    'Commands:\n'
+    'R <cell>   reveal a cell\n'
+    'F <cell>   put or remove a flag\n'
+    'T          hint: shows a safe cell (+' + str(HINT_PENALTY) + ' s penalty)\n'
+    'D          enable or disable debug mode\n'
+    'H          shows the list of commands\n'
+    'Q          quit the current game\n'
+)
+
+
+def create_state(rows, cols, nb_mines, seed='', level='custom'):
+    '''
+    Creates a dictionary which stores the whole game state.
+    :param rows: number of rows
+    :param cols: number of columns
+    :param nb_mines: number of mines
+    :param seed: seed given by the player ('' if none)
+    :param level: name of the level ('easy', 'medium', 'hard' or 'custom')
+    :return: dict, the state of new game
+    '''
+
+    return {
+        'rows': rows,
+        'cols': cols,
+        'nb_mines': nb_mines,
+        'seed': seed,
+        'level': level,
+        'board': create_board(rows, cols),
+        'numbers': None,
+        'mines': set(),
+        'mines_placed': False,
+        'revealed': set(),
+        'flags': set(),
+        'hit': None,
+        'game_over': False,
+        'won': False,
+        'start_time': None,
+        'end_time': None,
+        'hints': 0,
+    }
+
+
+def ask_int(ans, low, high):
+    '''
+    Asks an integer until the player gives a valid one.
+    :param ans: text displayed to the player
+    :param low: smallest accepted value
+    :param high: biggest accepted value
+    :return: int between low and high
+    '''
+    while True:
+        answer = input(ans).strip()
+        if answer.isdecimal() and low <= int(answer) <= high:
+            return int(answer)
+        print('Error: enter a whole number between ' + str(low) + ' and ' + str(high) + '.')
+
+
+def choose_level():
+    '''
+    Asks the level and returns the dimensions and the number of mines.
+    The level "custom" lets the player choose the size and the number of mines.
+    :return: tuple (rows, cols, nb_mines, seed, level)
+    '''
+
+    print('What difficulty level do you want to choose?')
+    print('Available levels: Easy, Medium, Hard, Custom')
+
+    while True:
+        answer = input('Your choice: ')
+        answer = answer.strip().lower()
+
+        if answer in LEVELS or answer == 'custom':
+            break
+        print('Error: unknown level. Type Easy, Medium, Hard or Custom')
+
+    if answer == 'custom':
+        rows = ask_int('Number of rows (' + str(CUSTOM_MIN) + '-' + str(CUSTOM_MAX) + '): ', CUSTOM_MIN, CUSTOM_MAX)
+        cols = ask_int('Number of columns (' + str(CUSTOM_MIN) + '-' + str(CUSTOM_MAX) + '): ', CUSTOM_MIN, CUSTOM_MAX)
+        max_mines = rows * cols * CUSTOM_MAX_MINES_PERCENT // 100
+        nb_mines = ask_int('Number of mines (1-' + str(max_mines) + '): ', 1, max_mines)
+    else:
+        rows, cols, nb_mines = LEVELS[answer]
+
+    seed = input('Seed (optional, press Enter to skip): ')
+    seed = seed.strip()
+
+    return rows, cols, nb_mines, seed, answer
+
+
+def create_board(rows, cols):
+    '''
+    Builds the board with given dimensions.
+    :param rows: number of rows
+    :param cols: number of columns
+    :return: a board, list of lists
+    '''
+
+    board = []
+    for _ in range(rows):
+        row = []
+        for _ in range(cols):
+            row.append('#')
+        board.append(row)
+    return board
+
+
+def place_mines(rows, cols, nb_mines, safe_cell):
+    '''
+    Randomly places mines on the game board. Safer first move: neither the safe cell nor its 8 neighbours contain a mine.
+    :param rows: number of rows
+    :param cols: number of columns
+    :param nb_mines: number of mines
+    :param safe_cell: tuple (row, column) which must stay free
+    :return: set of tuples (row, column)
+    '''
+    forbidden = set(neighbours(safe_cell[0], safe_cell[1], rows, cols))
+    forbidden.add(safe_cell)
+
+    if rows * cols - len(forbidden) < nb_mines:
+        forbidden = {safe_cell}
+
+    cells = []
+
+    for row in range(rows):
+        for col in range(cols):
+            if (row, col) not in forbidden:
+                cells.append((row, col))
+
+    mines = random.sample(cells, nb_mines)
+
+    return set(mines)
+
+
+def neighbours(row, col, rows, cols):
+    '''
+    Returns the valid neighbours (8 directions) of a cell.
+    :param row: row of the cell
+    :param col: column of the cell
+    :param rows: number of rows of the board
+    :param cols: number of columns of the board
+    :return: list of tuples (row, column)
+    '''
+    result = []
+
+    for r in range(row-1, row+2):
+        for c in range(col-1, col+2):
+            if 0<=r<rows and 0<=c<cols:
+                if (r, c) != (row, col):
+                    result.append((r,c))
+
+    return result
+
+
+def count_adjacent(row, col, rows, cols, mines):
+    '''
+    Counts the mines around the cell.
+    :param row: row of the cell
+    :param col: column of the cell
+    :param rows: number of rows of the board
+    :param cols: number of columns of the board
+    :param mines: set of mines positions
+    :return: an integer of neighbouring mines
+    '''
+
+    count = 0
+
+    for i in neighbours(row, col, rows, cols):
+        if i in mines:
+            count += 1
+
+    return count
+
+
+def compute_numbers(rows, cols, mines):
+    '''
+    Computes the number of neighbouring mines for the whole board.
+    :param rows: number of rows of the board
+    :param cols: number of cols of the board
+    :param mines: set of mines positions
+    :return: list of lists of integers
+    '''
+
+    numbers = []
+
+    for r in range(rows):
+        row = []
+        for c in range(cols):
+            row.append(count_adjacent(r, c, rows, cols, mines))
+        numbers.append(row)
+
+    return numbers
+
+
+def reveal(cell, state):
+    '''
+    Reveals a cell. After the first reveal, the mines are placed and the timer starts. A mine ends a game. A 0 triggers a flood fill.
+    The cell must be hidden and not flagged.
+    :param cell: tuple (row, column)
+    :param state: dict, the game state
+    :return: None
+    '''
+    if cell in state['revealed'] or cell in state['flags']:
+        return
+
+    if not state['mines_placed']:
+        if state['seed'] != '':
+            random.seed(state['seed'])
+        state['mines'] = place_mines(state['rows'], state['cols'], state['nb_mines'], cell)
+        state['numbers'] = compute_numbers(state['rows'], state['cols'], state['mines'])
+        state['mines_placed'] = True
+        state['start_time'] = time.time()
+
+    if cell in state['mines']:
+        state['hit'] = cell
+        state['game_over'] = True
+        return
+
+    stack = [cell]
+    while len(stack) > 0:
+        current = stack.pop()
+        r = current[0]
+        c = current[1]
+
+        if (r, c) in state['revealed'] or (r, c) in state['flags']:
+            continue
+
+        state['revealed'].add((r, c))
+        num = state['numbers'][r][c]
+
+        if num == 0:
+            state['board'][r][c] = '.'
+            neigh = neighbours(r, c, state['rows'], state['cols'])
+            for n in neigh:
+                if n not in state['revealed'] and n not in state['flags']:
+                    stack.append(n)
+        else:
+            state['board'][r][c] = str(num)
+
+
+def toggle_flag(cell, state):
+    '''
+    Puts or removes a flag on a hidden cell.
+    :param cell: tuple (row, column)
+    :param state: dict, the game state
+    :return: None
+    '''
+    r = cell[0]
+    c = cell[1]
+    if cell in state['flags']:
+        state['flags'].remove(cell)
+        state['board'][r][c] = '#'
+    else:
+        state['flags'].add(cell)
+        state['board'][r][c] = 'F'
+
+
+def cell_name(cell):
+    '''
+    Converts a cell (row, column) to the text typed by the player.
+    :param cell: tuple (row, column)
+    :return: string
+    '''
+    return LETTERS[cell[1]] + str(cell[0] + 1)
+
+
+def find_hint(state):
+    '''
+    Looks for a safe hidden cell. First it tries a real deduction from what the player can see: a revealed number already has all its mines flagged,
+    so its other hidden neighbours are safe. If there is none, any safe cell is given. Only works after the mines have been placed.
+    :param state: dict, the game state
+    :return: tuple (cell, deduced) where cell is None if there is nothing to reveal and deduced is True if the cell comes from a deduction
+    '''
+    rows = state['rows']
+    cols = state['cols']
+
+    for (r, c) in sorted(state['revealed']):
+        num = state['numbers'][r][c]
+        if num == 0:
+            continue
+
+        flagged = []
+        hidden = []
+        for n in neighbours(r, c, rows, cols):
+            if n in state['flags']:
+                flagged.append(n)
+            elif n not in state['revealed']:
+                hidden.append(n)
+
+        if len(flagged) == num:
+            for n in hidden:
+                if n not in state['mines']:
+                    return n, True
+
+    safe = []
+    for r in range(rows):
+        for c in range(cols):
+            pos = (r, c)
+            if pos not in state['mines'] and pos not in state['revealed'] and pos not in state['flags']:
+                safe.append(pos)
+
+    if len(safe) == 0:
+        return None, False
+    return random.choice(safe), False
+
+
+def get_elapsed(state):
+    '''
+    Gives the time spent in the game (0 before the first reveal).
+    The timer stops when the game is over.
+    :param state: dict, the game state
+    :return: float, seconds
+    '''
+    if state['start_time'] is None:
+        return 0.0
+    if state['end_time'] is not None:
+        return state['end_time'] - state['start_time']
+    return time.time() - state['start_time']
+
+
+def final_time(state):
+    '''
+    Computes the score of a game: elapsed time + penalty for the hints used.
+    :param state: dict, the game state
+    :return: float, seconds
+    '''
+    return get_elapsed(state) + state['hints'] * HINT_PENALTY
+
+
+def load_scores():
+    '''
+    Reads the scoreboard from the file (one line per score: "level seconds").
+    A missing or damaged file gives an empty scoreboard.
+    :return: dict {level: sorted list of the best times}
+    '''
+    scores = {}
+    for level in LEVELS:
+        scores[level] = []
+
+    try:
+        with open(SCORE_FILE, 'r') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) != 2 or parts[0] not in scores:
+                    continue
+                try:
+                    scores[parts[0]].append(float(parts[1]))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+
+    for level in scores:
+        scores[level].sort()
+        scores[level] = scores[level][:MAX_SCORES]
+
+    return scores
+
+
+def save_scores(scores):
+    '''
+    Writes the scoreboard in the file.
+    :param scores: dict {level: list of times}
+    :return: bool, True if the file was written
+    '''
+    try:
+        with open(SCORE_FILE, 'w') as f:
+            for level in scores:
+                for seconds in scores[level]:
+                    f.write(level + ' ' + str(round(seconds, 1)) + '\n')
+    except OSError:
+        return False
+    return True
+
+
+def add_score(scores, level, seconds):
+    '''
+    Inserts a time in the scoreboard of a level (only the best ones are kept).
+    :param scores: dict {level: list of times}
+    :param level: name of the level
+    :param seconds: time of the game
+    :return: int, the rank (1 = best) or None if it is not in the best times
+    '''
+    seconds = round(seconds, 1)
+    rank = 1
+    for old_time in scores[level]:
+        if old_time <= seconds:
+            rank += 1
+    scores[level].append(seconds)
+    scores[level].sort()
+    scores[level] = scores[level][:MAX_SCORES]
+
+    if rank > MAX_SCORES:
+        return None
+    return rank
+
+
+def display_scores(scores, level, rank):
+    '''
+    Prints the best times of one level and marks the time of the player.
+    :param scores: dict {level: list of times}
+    :param level: name of the level
+    :param rank: rank of the last game (1 = best) or None if not in the best times
+    :return: None
+    '''
+    print('\n=== BEST TIMES: ' + level.upper() + ' ===')
+    for i in range(len(scores[level])):
+        line = str(i + 1) + '. ' + str(scores[level][i]) + ' s'
+        if rank == i + 1:
+            line += '  <- you'
+        print(line)
+
+
+def parse_command(text, rows, cols):
+    '''
+    Validates the text typed by the player and returns the command and the cell as a tuple.
+    :param text: string input from the user
+    :param rows: number of rows on the board
+    :param cols: number of columns on the board
+    :return: tuple (command, cell) or (None, error_message)
+    '''
+    text = text.strip().upper()
+    parts = text.split()
+
+    if len(parts) == 0:
+        return None, 'Error: empty command. Type H for help.'
+
+    cmd = parts[0]
+
+    if cmd in ('D', 'H', 'Q', 'T'):
+        if len(parts) > 1:
+            return None, 'Error: command ' + cmd + ' does not need a cell.'
+        return cmd, None
+
+    if cmd == 'R' or cmd == 'F':
+        if len(parts) != 2:
+            return None, 'Error: you need to enter a cell (like ' + cmd + ' E5).'
+
+        coord = parts[1]
+        if len(coord) < 2:
+            return None, 'Error: bad cell format. Use letter and number (like C4).'
+
+        col_letter = coord[0]
+        row_part = coord[1:]
+
+        if col_letter not in LETTERS or not row_part.isdecimal():
+            return None, 'Error: bad cell format. Use letter and number (like C4).'
+
+        col = LETTERS.index(col_letter)
+        row = int(row_part) - 1
+
+        if row < 0 or row >= rows or col < 0 or col >= cols:
+            return None, 'Error: cell is outside the board.'
+
+        return cmd, (row, col)
+
+    return None, 'Error: unknown command. Type H for help.'
+
+
+def colorize(symbol):
+    '''
+    Adds the terminal colour of a symbol.
+    :param symbol: one character of the board
+    :return: string
+    '''
+    if symbol not in COLORS:
+        return symbol
+    return '\033[' + COLORS[symbol] + 'm' + symbol + RESET
+
+
+def display_board(state, show_mines=False):
+    '''
+    Prints the grid, the headers, the number of mines left and the timer.
+    :param state: dict, the game state
+    :param show_mines: bool, whether to show all mines
+    :return: None
+    '''
+    rows = state['rows']
+    cols = state['cols']
+
+    header = '    '
+    for c in range(cols):
+        header += LETTERS[c] + ' '
+    print('\n' + header)
+
+    for r in range(rows):
+        if r + 1 < 10:
+            line = ' ' + str(r + 1) + '  '
+        else:
+            line = str(r + 1) + '  '
+
+        for c in range(cols):
+            pos = (r, c)
+            if pos == state['hit']:
+                symbol = 'X'
+            elif show_mines and pos in state['mines']:
+                if pos in state['flags']:
+                    symbol = 'F'
+                else:
+                    symbol = '*'
+            elif state['game_over'] and pos in state['flags'] and pos not in state['mines']:
+                symbol = 'W'
+            else:
+                symbol = state['board'][r][c]
+            line += colorize(symbol) + ' '
+
+        print(line)
+
+    mines_left = state['nb_mines'] - len(state['flags'])
+    print('\nMines left:', mines_left)
+    if state['start_time'] is not None:
+        print('Time: ' + str(round(get_elapsed(state), 1)) + ' s')
+    if state['hints'] > 0:
+        print('Hints used: ' + str(state['hints']) + ' (+' + str(state['hints'] * HINT_PENALTY) + ' s)')
+
+
+def check_win(state):
+    '''
+    Checks if all safe cells have been revealed.
+    :param state: dict, the game state
+    :return: bool, True if won, False otherwise
+    '''
+    total_cells = state['rows'] * state['cols']
+    if len(state['revealed']) == total_cells - state['nb_mines']:
+        return True
+    return False
+
+
+def give_hint(state):
+    '''
+    T command: prints a safe cell and counts the hint.
+    :param state: dict, the game state
+    :return: None
+    '''
+    if not state['mines_placed']:
+        print('The first move is always safe (and its neighbours too): reveal any cell.')
+        return
+
+    cell, deduced = find_hint(state)
+    if cell is None:
+        print('No hint available.')
+        return
+
+    state['hints'] += 1
+    if deduced:
+        print('Hint: ' + cell_name(cell) + ' is safe (deduced from your flags).')
+    else:
+        print('Hint: ' + cell_name(cell) + ' is safe.')
+    print('Penalty: +' + str(HINT_PENALTY) + ' s.')
+
+
+def record_win(state, scores):
+    '''
+    Prints the final time of a won game and updates the scoreboard.
+    Custom games are not recorded because their size is not comparable.
+    :param state: dict, the game state
+    :param scores: dict {level: list of times}
+    :return: None
+    '''
+    seconds = round(final_time(state), 1)
+    print('Your time: ' + str(seconds) + ' s')
+
+    if state['level'] not in scores:
+        return
+
+    rank = add_score(scores, state['level'], seconds)
+
+    if rank is not None:
+        if rank == 1:
+            print('NEW RECORD for level ' + state['level'] + '!')
+        else:
+            print('You are number ' + str(rank) + ' in the best times of level ' + state['level'] + '.')
+
+        if not save_scores(scores):
+            print('Warning: the scoreboard could not be saved in ' + SCORE_FILE + '.')
+
+    display_scores(scores, state['level'], rank)
+
+
+def play_game(scores):
+    '''
+    Runs one game from choosing level to the end.
+    :param scores: dict {level: list of times}, the scoreboard
+    :return: None
+    '''
+    rows, cols, nb_mines, seed, level = choose_level()
+    state = create_state(rows, cols, nb_mines, seed, level)
+    debug_mode = False
+
+    while not state['game_over']:
+        display_board(state, debug_mode)
+        user_input = input('Command (R cell / F cell / T / D / H / Q): ')
+        cmd, data = parse_command(user_input, rows, cols)
+
+        if cmd is None:
+            print(data)
+            continue
+
+        if cmd == 'H':
+            print('\n' + HELP)
+        elif cmd == 'D':
+            debug_mode = not debug_mode
+            if debug_mode:
+                print('Debug mode ON')
+            else:
+                print('Debug mode OFF')
+        elif cmd == 'T':
+            give_hint(state)
+        elif cmd == 'Q':
+            print('You quit the game.')
+            return
+        elif cmd == 'F':
+            if data in state['revealed']:
+                print('Error: cell is already revealed.')
+            else:
+                toggle_flag(data, state)
+        elif cmd == 'R':
+            if data in state['revealed']:
+                print('Error: cell is already revealed.')
+            elif data in state['flags']:
+                print('Error: cell is flagged. Remove the flag first.')
+            else:
+                reveal(data, state)
+                if not state['game_over'] and check_win(state):
+                    state['won'] = True
+                    state['game_over'] = True
+
+    state['end_time'] = time.time()
+    display_board(state, True)
+    if state['won']:
+        print('Congratulations! You won!')
+        record_win(state, scores)
+    else:
+        print('BOOM! You hit a mine. Game over!')
+
+
+def main():
+    '''
+    Main menu loop to play again or quit.
+    :return: None
+    '''
+    print('=== MINESWEEPER ===')
+    scores = load_scores()
+    while True:
+        play_game(scores)
+        ans = input('\nDo you want to play again? (Y/N): ').strip().lower()
+        while ans != 'y' and ans != 'yes' and ans != 'n' and ans != 'no':
+            ans = input('Please type Y or N: ').strip().lower()
+        if ans == 'n' or ans == 'no':
+            print('Bye!')
+            break
+
+
+if __name__ == '__main__':
+    main()
